@@ -8,6 +8,7 @@ import (
         "fmt"
         "io/ioutil"
         "log"
+        "net"
         "net/http"
         "net/url"
         "os"
@@ -57,6 +58,75 @@ func minimum(a, b, c int) int {
         return c
 }
 
+const maxRedirects = 10
+
+// pathWithQuery returns the path and query string for URL construction.
+func pathWithQuery(u *url.URL) string {
+        if u.RawQuery == "" {
+                return u.Path
+        }
+        return u.Path + "?" + u.RawQuery
+}
+
+// formatCandidateURL builds the probe URL for a candidate IP.
+// IPv6 addresses are bracketed on a local copy so later scheme/port
+// iterations do not accumulate extra brackets.
+func formatCandidateURL(scheme, ip, port, pathQuery string) string {
+        return scheme + "://" + net.JoinHostPort(ip, port) + pathQuery
+}
+
+func closeResponse(resp *http.Response) {
+        if resp != nil && resp.Body != nil {
+                resp.Body.Close()
+        }
+}
+
+func targetURL(u *url.URL) string {
+        return u.Scheme + "://" + u.Host + pathWithQuery(u)
+}
+
+func usableRedirectURL(resp *http.Response) (*url.URL, error) {
+        if resp == nil {
+                return nil, errors.New("redirect with no usable Location")
+        }
+        next, err := resp.Location()
+        if err != nil || next == nil || next.Scheme == "" || next.Host == "" {
+                if err == nil {
+                        err = errors.New("missing Location")
+                }
+                return nil, fmt.Errorf("redirect with no usable Location: %w", err)
+        }
+        return next, nil
+}
+
+// fetchOriginal retrieves the target URL and follows redirects.
+// Redirect bodies are closed. The caller must close the returned response body.
+func fetchOriginal(client *http.Client, redirectErr error, u *url.URL) (*http.Response, *url.URL, error) {
+        current := u
+        resp, err := client.Get(targetURL(current))
+        followed := 0
+        for errors.Is(err, redirectErr) {
+                if followed >= maxRedirects {
+                        closeResponse(resp)
+                        return nil, current, fmt.Errorf("too many redirects (max %d)", maxRedirects)
+                }
+                if resp == nil {
+                        return nil, current, err
+                }
+                next, locErr := usableRedirectURL(resp)
+                status := resp.StatusCode
+                closeResponse(resp)
+                if locErr != nil {
+                        return nil, current, locErr
+                }
+                fmt.Println("Redirect", status, "to:", next)
+                current = next
+                followed++
+                resp, err = client.Get(targetURL(current))
+        }
+        return resp, current, err
+}
+
 // Make HTTP request, check response
 func worker(ips <-chan string, resChan chan<- string, wg *sync.WaitGroup, client *http.Client, u *url.URL, ogBody string, threshold int, ports []string) {
         defer wg.Done()
@@ -66,14 +136,9 @@ func worker(ips <-chan string, resChan chan<- string, wg *sync.WaitGroup, client
                 for _, scheme := range schemes {
                         for _, port := range ports {
 
-                                // Check if ip address from stdin is ipv6
-                                if strings.Count(ip, ":") >= 2 {
-                                        ip = "[" + ip + "]"
-                                }
-
                                 // Create ip URL
-                                ipUrl := scheme + "://" + ip + ":" + port + u.Path
-                                
+                                ipUrl := formatCandidateURL(scheme, ip, port, pathWithQuery(u))
+
                                 // Create a request
                                 req, err := http.NewRequest("GET", ipUrl, nil)
                                 if err != nil {
@@ -89,10 +154,12 @@ func worker(ips <-chan string, resChan chan<- string, wg *sync.WaitGroup, client
                                 if err != nil {
                                         // Redirects are skipped here silently as errors
                                         // due to CheckRedirect
+                                        closeResponse(resp)
                                         continue
                                 }
 
                                 body, err := ioutil.ReadAll(resp.Body)
+                                closeResponse(resp)
                                 if err != nil {
                                         fmt.Println("Error: ", err)
                                         continue
@@ -127,7 +194,7 @@ func main() {
                 fmt.Println("A list of IP addresses must be provided via stdin, along with an host/URL of the website you are trying to find the origin of.\n\nE.g. prips 1.1.1.0/24 | hakoriginfinder -h https://www.hakluke.com\n\nOptions:")
                 flag.PrintDefaults()
                 os.Exit(2)
-	    }
+        }
 
         // Handle ports argument
         ports := strings.Split(*scanPorts, ",")
@@ -160,24 +227,18 @@ func main() {
         }
 
         // Get original URL
-        resp := &http.Response{}
-        var err error
-        resp, err = client.Get(u.Scheme + "://" + u.Host + u.Path)
-        // Handle redirect error
-        for errors.Is(err, RedirectAttemptedError) {
-                redirectUrl, _ := resp.Location()
-                fmt.Println("Redirect", resp.StatusCode, "to:", redirectUrl)
-                u = redirectUrl
-                resp, err = client.Get(u.Scheme + "://" + u.Host + u.Path)
-        }
+        resp, finalURL, err := fetchOriginal(client, RedirectAttemptedError, u)
         // Handle any error
         if err != nil {
+                closeResponse(resp)
                 log.Println("Error getting original URL:", err)
                 os.Exit(2)
         }
+        u = finalURL
 
         // Read the response
         body, err := ioutil.ReadAll(resp.Body)
+        closeResponse(resp)
         if err != nil {
                 log.Fatal("Error reading HTTP response from original host.", err)
         }
